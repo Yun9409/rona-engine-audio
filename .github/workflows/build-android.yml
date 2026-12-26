@@ -1,0 +1,106 @@
+name: Build & Release rona-engine-audio (ARM64)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v1.0.0)'
+        required: true
+        default: 'v1.0.0'
+      upstream_ref:
+        description: 'Upstream 0xShug0/audio.cpp tag (default: v0.9.9)'
+        required: false
+        default: 'v0.9.9'
+
+permissions:
+  contents: write
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/share/boost /opt/hostedtoolcache/CodeQL /usr/local/lib/android/sdk/ndk/25.* /usr/local/lib/android/sdk/ndk/26.* || true
+
+      - name: Setup Android NDK & build tools
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          NDK_DIR=$(find "$SDK_ROOT/ndk" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n 1)
+          echo "Using Android NDK: $NDK_DIR"
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ninja-build zip binutils
+
+      - name: Cross-compile ARM64 static 16KB-aligned audio.cpp (ZONOS3-Mini)
+        env:
+          AUDIO_REF: ${{ inputs.upstream_ref || 'v0.9.9' }}
+        run: bash scripts/build-audio.sh dist/arm64-v8a
+
+      - name: Package, Verify 16KB ELF & Publish Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -a
+          source /tmp/kora-audio-versions.env || true
+          set +a
+
+          python3 scripts/verify_elf_16kb.py dist/arm64-v8a
+
+          ZIP_NAME="rona-engine-audio-arm64-v8a-${TAG}.zip"
+          (cd dist/arm64-v8a && zip -q "../../${ZIP_NAME}" *.so)
+
+          python3 - << 'PY_MANIFEST'
+          import glob, hashlib, json, os
+
+          tag = os.environ.get("TAG", "v1.0.0")
+          zip_name = f"rona-engine-audio-arm64-v8a-{tag}.zip"
+          zip_sha = hashlib.sha256(open(zip_name, "rb").read()).hexdigest()
+          zip_size = os.path.getsize(zip_name)
+
+          files = []
+          for p in sorted(glob.glob("dist/arm64-v8a/*.so")):
+              h = hashlib.sha256(open(p, "rb").read()).hexdigest()
+              files.append({
+                  "name": os.path.basename(p),
+                  "size": os.path.getsize(p),
+                  "sha256": h,
+              })
+
+          meta = {
+              "name": "rona-engine-audio",
+              "version": tag.lstrip("v"),
+              "tag": tag,
+              "abi": "arm64-v8a",
+              "upstream": {
+                  "repo": "0xShug0/audio.cpp",
+                  "ref": os.environ.get("AUDIO_REF", "v0.9.9"),
+                  "sha": os.environ.get("AUDIO_SHA", ""),
+                  "shortSha": os.environ.get("AUDIO_SHORT", ""),
+                  "commitDate": os.environ.get("AUDIO_DATE", ""),
+              },
+              "models": ["zonos3"],
+              "pageAlignmentBytes": 16384,
+              "asset": {
+                  "name": zip_name,
+                  "size": zip_size,
+                  "sha256": zip_sha,
+              },
+              "files": files,
+          }
+          with open("manifest.json", "w", encoding="utf-8") as f:
+              json.dump(meta, f, indent=2)
+          print(json.dumps(meta, indent=2))
+          PY_MANIFEST
+
+          sha256sum "${ZIP_NAME}" manifest.json > SHA256SUMS.txt
+          gh release create "$TAG" "${ZIP_NAME}" manifest.json SHA256SUMS.txt \
+            --title "rona-engine-audio ${TAG}" \
+            --notes "Android arm64-v8a static 16KB-aligned audio.cpp (${AUDIO_REF:-v0.9.9}) binaries (libaudio_cli.so, libaudio_server.so) for on-device ZONOS3-Mini voice cloning." || \
+          gh release upload "$TAG" "${ZIP_NAME}" manifest.json SHA256SUMS.txt --clobber
